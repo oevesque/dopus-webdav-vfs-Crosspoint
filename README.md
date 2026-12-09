@@ -27,6 +27,7 @@ Access your WebDAV servers directly from the Directory Opus location bar:
 
 - `davs://user:password@domain.com:8443/path`
 - `dav://domain.com/path`
+- `dav://192.168.1.8`
 
 the Crosspointreader doesn't handle password, juste type A/A when asked!
 
