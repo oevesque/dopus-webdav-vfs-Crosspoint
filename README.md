@@ -21,7 +21,7 @@ Works out-of-the-box with **standard WebDAV, Nextcloud, OwnCloud, Synology NAS, 
 
 ##  Usage
 
-Put your XTEink with CrosspoinReader in connectiviy mode (the screen with the QRcode)
+Put your XTEink with CrosspoinReader in connectivity mode (the screen with the QRcode)
 
 Access your WebDAV servers directly from the Directory Opus location bar:
 
