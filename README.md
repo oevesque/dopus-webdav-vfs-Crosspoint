@@ -19,6 +19,8 @@ Works out-of-the-box with **standard WebDAV, Nextcloud, OwnCloud, Synology NAS, 
 1. Copy the compiled DOpusWebDAV.dll to your Directory Opus VFSPlugins directory. C:\Program Files\GPSoftware\Directory Opus\VFSPlugins  
 2. Restart Directory Opus.
 
+option: If you don't trust the compiled dll, you can make you own with the command "cl.exe  /MT /O2 /EHsc /utf-8 /LD DOpusWebDAV.cpp pugixml.cpp WebDAVClient.cpp /link /DEF:DOpusWebDAV.def /OUT:DOpusWebDAV.dll"
+
 ##  Usage
 
 Put your XTEink with CrosspoinReader in connectivity mode (the screen with the QRcode)
