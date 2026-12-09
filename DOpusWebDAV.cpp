@@ -8,6 +8,7 @@
 #include "WebDAVClient.h"
 
 #pragma comment(lib, "Shell32.lib")
+#pragma comment(lib, "User32.lib")
 
 static const GUID GUIDPlugin_WebDAV = 
 { 0x98A4BC21, 0x1F2A, 0x4E5D, { 0x8B, 0x1C, 0xA1, 0x9F, 0x42, 0x7D, 0x33, 0x12 } };
@@ -156,40 +157,35 @@ extern "C" __declspec(dllexport) BOOL VFS_ReadFile(HANDLE hVFSData, LPVFSFUNCDAT
 }
 
 extern "C" __declspec(dllexport) BOOL VFS_WriteFile(HANDLE hVFSData, LPVFSFUNCDATA lpFuncData, HANDLE hFile, LPVOID lpData, DWORD dwSize, BOOL fFlush, LPDWORD lpdwWriteSize) {
-    WebDAVClient::FileStreamContext* ctx = (WebDAVClient::FileStreamContext*)hFile; 
-    if (!ctx || !ctx->isWrite || !ctx->hRequest) return FALSE;
-    if (dwSize == 0) return TRUE;
-    char chunkHeader[32]; sprintf_s(chunkHeader, "%X\r\n", dwSize); DWORD bytesWritten = 0;
-    if (!WinHttpWriteData(ctx->hRequest, chunkHeader, (DWORD)strlen(chunkHeader), &bytesWritten)) return FALSE;
-    if (!WinHttpWriteData(ctx->hRequest, lpData, dwSize, &bytesWritten)) return FALSE;
-    if (!WinHttpWriteData(ctx->hRequest, "\r\n", 2, &bytesWritten)) return FALSE;
-    if (lpdwWriteSize) *lpdwWriteSize = dwSize; return TRUE;
+    WebDAVClient::FileStreamContext* ctx = (WebDAVClient::FileStreamContext*)hFile;
+    if (!ctx || !ctx->isWrite || ctx->hTemp == NULL || ctx->hTemp == INVALID_HANDLE_VALUE) return FALSE;
+    if (dwSize == 0) { if (lpdwWriteSize) *lpdwWriteSize = 0; return TRUE; }
+    // Les donnees sont stockees dans un fichier temporaire ; l'envoi reel (PUT avec Content-Length)
+    // a lieu dans VFS_CloseFile.
+    DWORD written = 0;
+    if (!WriteFile(ctx->hTemp, lpData, dwSize, &written, NULL) || written != dwSize) return FALSE;
+    ctx->bytesBuffered += written;
+    if (lpdwWriteSize) *lpdwWriteSize = written;
+    return TRUE;
 }
 
 extern "C" __declspec(dllexport) void VFS_CloseFile(HANDLE hVFSData, LPVFSFUNCDATA lpFuncData, HANDLE hFile) {
-    WebDAVClient::FileStreamContext* ctx = (WebDAVClient::FileStreamContext*)hFile; 
+    WebDAVClient::FileStreamContext* ctx = (WebDAVClient::FileStreamContext*)hFile;
     if (!ctx) return;
-    if (ctx->isWrite && ctx->hRequest) {
-        DWORD bw; WinHttpWriteData(ctx->hRequest, "0\r\n\r\n", 5, &bw);
-        
-        if (WinHttpReceiveResponse(ctx->hRequest, NULL)) {
-            DWORD statusCode = 0; DWORD sz = sizeof(statusCode);
-            WinHttpQueryHeaders(ctx->hRequest, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &statusCode, &sz, WINHTTP_NO_HEADER_INDEX);
-            
-            DWORD dwSize = 0, dwDownloaded = 0; char discardBuf[1024];
-            do {
-                if (!WinHttpQueryDataAvailable(ctx->hRequest, &dwSize) || dwSize == 0) break;
-                if (dwSize > sizeof(discardBuf)) dwSize = sizeof(discardBuf);
-                if (!WinHttpReadData(ctx->hRequest, discardBuf, dwSize, &dwDownloaded)) break;
-            } while (dwSize > 0);
-            if (statusCode >= 200 && statusCode < 300) {
-                WebDAVClient::InvalidateCache(ctx->urlInfo);
-            }
+    if (ctx->isWrite) {
+        DWORD status = 0, err = 0;
+        if (!WebDAVClient::FinishUpload(ctx, status, err)) {
+            // VFS_CloseFile ne peut pas renvoyer d'erreur a Directory Opus : on l'affiche nous-memes.
+            WCHAR msg[1024];
+            StringCchPrintfW(msg, 1024, L"L'envoi du fichier a echoue.\n\n%ls%ls\n\nCode HTTP : %lu\nCode d'erreur WinHTTP/Windows : %lu",
+                             ctx->urlInfo.host.c_str(), ctx->urlInfo.path.c_str(), (unsigned long)status, (unsigned long)err);
+            MessageBoxW(NULL, msg, L"DOpus WebDAV", MB_OK | MB_ICONERROR | MB_SETFOREGROUND);
         }
+        if (ctx->hTemp != NULL && ctx->hTemp != INVALID_HANDLE_VALUE) CloseHandle(ctx->hTemp);  // supprime le fichier temporaire
     }
     if (ctx->hRequest) WinHttpCloseHandle(ctx->hRequest);
     if (ctx->hConnect) WinHttpCloseHandle(ctx->hConnect);
-    delete ctx; 
+    delete ctx;
 }
 
 extern "C" __declspec(dllexport) BOOL VFS_DeleteFileW(HANDLE hData, LPVFSFUNCDATA lpFuncData, LPWSTR lpszFile) {

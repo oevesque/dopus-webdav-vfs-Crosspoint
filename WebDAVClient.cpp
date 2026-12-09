@@ -482,23 +482,88 @@ WebDAVClient::FileStreamContext* WebDAVClient::BeginDownload(const WebDAVUrl& ur
 }
 
 WebDAVClient::FileStreamContext* WebDAVClient::BeginUpload(const WebDAVUrl& urlInfo) {
-    FileStreamContext* ctx = new FileStreamContext{true, NULL, NULL, 0, urlInfo};
-    ctx->hConnect = WinHttpConnect(s_hGlobalSession, urlInfo.host.c_str(), urlInfo.port, 0);
-    if (!ctx->hConnect) { delete ctx; return NULL; }
-    
-    DWORD flags = (urlInfo.port == INTERNET_DEFAULT_HTTPS_PORT || _wcsicmp(urlInfo.scheme.c_str(), L"davs") == 0) ? WINHTTP_FLAG_SECURE : 0;
-    ctx->hRequest = WinHttpOpenRequest(ctx->hConnect, L"PUT", UrlEncodePath(urlInfo.path).c_str(), NULL, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
-    
-    std::wstring headers = L"Transfer-Encoding: chunked\r\n";
-    if (!urlInfo.username.empty()) headers += L"Authorization: Basic " + Utf8ToWide(Base64Encode(urlInfo.username, urlInfo.password)) + L"\r\n";
-    
-    if (WinHttpSendRequest(ctx->hRequest, headers.c_str(), -1, WINHTTP_NO_REQUEST_DATA, 0, WINHTTP_IGNORE_REQUEST_TOTAL_LENGTH, 0)) {
-        return ctx;
+    // Le contenu est d'abord ecrit dans un fichier temporaire : la taille totale est ainsi
+    // connue a la fin, et l'envoi peut se faire avec un en-tete Content-Length classique
+    // (les serveurs embarques, ex. ESP32/CrossPoint, ne gerent pas Transfer-Encoding: chunked).
+    wchar_t tempDir[MAX_PATH + 1] = {0};
+    wchar_t tempFile[MAX_PATH + 1] = {0};
+    DWORD n = GetTempPathW(MAX_PATH, tempDir);
+    if (n == 0 || n > MAX_PATH) return NULL;
+    if (!GetTempFileNameW(tempDir, L"dav", 0, tempFile)) return NULL;
+    HANDLE hTemp = CreateFileW(tempFile, GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+                               FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, NULL);
+    if (hTemp == INVALID_HANDLE_VALUE) { DeleteFileW(tempFile); return NULL; }
+    return new FileStreamContext{true, NULL, NULL, 0, urlInfo, hTemp, 0};
+}
+
+bool WebDAVClient::FinishUpload(FileStreamContext* ctx, DWORD& outStatus, DWORD& outError) {
+    outStatus = 0; outError = ERROR_SUCCESS;
+    if (!ctx || !ctx->isWrite || ctx->hTemp == NULL || ctx->hTemp == INVALID_HANDLE_VALUE || !s_hGlobalSession) {
+        outError = ERROR_INVALID_HANDLE; return false;
     }
-    
-    if (ctx->hRequest) WinHttpCloseHandle(ctx->hRequest);
-    if (ctx->hConnect) WinHttpCloseHandle(ctx->hConnect);
-    delete ctx; return NULL;
+    const WebDAVUrl& urlInfo = ctx->urlInfo;
+
+    LARGE_INTEGER zero; zero.QuadPart = 0;
+    LARGE_INTEGER fileLen;
+    if (!SetFilePointerEx(ctx->hTemp, zero, NULL, FILE_BEGIN) || !GetFileSizeEx(ctx->hTemp, &fileLen)) {
+        outError = GetLastError(); return false;
+    }
+    const uint64_t total = (uint64_t)fileLen.QuadPart;
+
+    HINTERNET hConnect = WinHttpConnect(s_hGlobalSession, urlInfo.host.c_str(), urlInfo.port, 0);
+    if (!hConnect) { outError = GetLastError(); return false; }
+    DWORD flags = (urlInfo.port == INTERNET_DEFAULT_HTTPS_PORT || _wcsicmp(urlInfo.scheme.c_str(), L"davs") == 0) ? WINHTTP_FLAG_SECURE : 0;
+    HINTERNET hRequest = WinHttpOpenRequest(hConnect, L"PUT", UrlEncodePath(urlInfo.path).c_str(), NULL, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
+    if (!hRequest) { outError = GetLastError(); WinHttpCloseHandle(hConnect); return false; }
+
+    // Les petits serveurs peuvent etre lents (ecriture sur carte SD) : timeouts genereux.
+    WinHttpSetTimeouts(hRequest, 0, 60000, 300000, 300000);
+
+    std::wstring headers = L"Content-Type: application/octet-stream\r\n";
+    if (!urlInfo.username.empty()) headers += L"Authorization: Basic " + Utf8ToWide(Base64Encode(urlInfo.username, urlInfo.password)) + L"\r\n";
+    DWORD totalParam = (DWORD)total;
+    if (total > 0xFFFFFFFFull) {
+        headers += L"Content-Length: " + std::to_wstring(total) + L"\r\n";
+        totalParam = WINHTTP_IGNORE_REQUEST_TOTAL_LENGTH;
+    }
+
+    bool success = false;
+    if (WinHttpSendRequest(hRequest, headers.c_str(), (DWORD)-1, WINHTTP_NO_REQUEST_DATA, 0, totalParam, 0)) {
+        bool bodyOk = true;
+        std::vector<BYTE> buf(65536);
+        uint64_t remaining = total;
+        while (remaining > 0) {
+            DWORD toRead = (DWORD)(remaining < buf.size() ? remaining : buf.size());
+            DWORD got = 0;
+            if (!ReadFile(ctx->hTemp, buf.data(), toRead, &got, NULL) || got == 0) { outError = GetLastError(); bodyOk = false; break; }
+            DWORD sent = 0;
+            if (!WinHttpWriteData(hRequest, buf.data(), got, &sent) || sent != got) { outError = GetLastError(); bodyOk = false; break; }
+            remaining -= got;
+        }
+        if (bodyOk) {
+            if (WinHttpReceiveResponse(hRequest, NULL)) {
+                DWORD statusCode = 0; DWORD sz = sizeof(statusCode);
+                WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &statusCode, &sz, WINHTTP_NO_HEADER_INDEX);
+                outStatus = statusCode;
+                // On vide la reponse (corps eventuel) avant de fermer.
+                char discard[1024]; DWORD avail = 0, rd = 0;
+                while (WinHttpQueryDataAvailable(hRequest, &avail) && avail > 0) {
+                    if (avail > sizeof(discard)) avail = sizeof(discard);
+                    if (!WinHttpReadData(hRequest, discard, avail, &rd) || rd == 0) break;
+                }
+                success = (statusCode >= 200 && statusCode < 300);
+            } else {
+                outError = GetLastError();
+            }
+        }
+    } else {
+        outError = GetLastError();
+    }
+
+    WinHttpCloseHandle(hRequest);
+    WinHttpCloseHandle(hConnect);
+    if (success) InvalidateCache(urlInfo);
+    return success;
 }
 
 std::string WebDAVClient::UrlDecode(const std::string& value) {

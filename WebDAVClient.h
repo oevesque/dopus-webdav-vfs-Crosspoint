@@ -1,5 +1,6 @@
 #pragma once
 #include <windows.h>
+#include <cstdint>
 #include <string>
 #include <vector>
 #include <winhttp.h>
@@ -43,6 +44,8 @@ public:
         HINTERNET hRequest;
         uint64_t fileSize;
         WebDAVUrl urlInfo;
+        HANDLE hTemp;             // upload: fichier temporaire (suppression auto a la fermeture)
+        uint64_t bytesBuffered;   // upload: octets deja ecrits dans le fichier temporaire
     };
 
     static std::vector<WebDAVFileInfo> ListDirectory(const WebDAVUrl& urlInfo);
@@ -56,6 +59,8 @@ public:
 
     static FileStreamContext* BeginDownload(const WebDAVUrl& urlInfo);
     static FileStreamContext* BeginUpload(const WebDAVUrl& urlInfo);
+    // Envoie le fichier temporaire en PUT avec Content-Length (pas de chunked).
+    static bool FinishUpload(FileStreamContext* ctx, DWORD& outStatus, DWORD& outError);
 
     static std::unordered_map<std::wstring, std::pair<std::wstring, std::wstring>> s_credCache;
     static std::mutex s_credMutex;
