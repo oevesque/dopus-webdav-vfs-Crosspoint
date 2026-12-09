@@ -6,7 +6,7 @@
 🔥 **Supported Protocols:**
 Works out-of-the-box with **standard WebDAV, Nextcloud, OwnCloud, Synology NAS, AList**, and any other storage system supporting the WebDAV protocol. 
 
-** This fork was created to enable specific handling of the WEBDAV protocol for the [Crosspointreader](https://crosspointreader.com/) (version 2). **
+**This fork was created to enable specific handling of the WEBDAV protocol for the [Crosspointreader](https://crosspointreader.com/) (version 2).**
 
 ## Features
 
